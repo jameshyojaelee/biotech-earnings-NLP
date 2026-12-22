@@ -33,4 +33,9 @@ htmlcov/
 data_raw/
 data_processed/
 
+# Web app build artifacts
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
 project_overview.md

@@ -1,288 +1,252 @@
-"""Streamlit dashboard for biotech earnings NLP."""
+"""Modern Plotly-powered Streamlit dashboard for Biotech Earnings NLP v2."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
-import altair as alt
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 import yaml
 
-SIGNAL_LABELS = {
-    "trial_update": "Trial update",
-    "guidance_change": "Guidance change",
-    "safety_signal": "Safety signal",
-    "regulatory_mention": "Regulatory mention",
+st.set_page_config(
+    page_title="Biotech Earnings NLP · Signal Studio",
+    page_icon="🧬",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+PALETTE = {
+    "bg": "#080C14",
+    "surface": "#0F1623",
+    "border": "#1E293B",
+    "emerald": "#10B981",
+    "rose": "#F43F5E",
+    "sky": "#38BDF8",
+    "amber": "#F59E0B",
+    "violet": "#A78BFA",
+    "text": "#F1F5F9",
+    "muted": "#94A3B8",
+}
+
+SUBSECTOR_COLORS = {
+    "biopharma": PALETTE["emerald"],
+    "medtech": PALETTE["sky"],
+    "tools": PALETTE["violet"],
+    "services": PALETTE["amber"],
 }
 
 
 @st.cache_data
-def load_config(config_path: Path) -> dict:
-    with open(config_path, "r", encoding="utf-8") as f:
+def load_config(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
 @st.cache_data
-def load_data(config: dict) -> pd.DataFrame:
-    path = Path(config.get("events_with_features_path", "data_processed/events_with_features.parquet"))
-    df = pd.read_parquet(path)
-    df["earnings_date"] = pd.to_datetime(df["earnings_date"], errors="coerce")
-    return df
+def load_datasets(config: dict):
+    events = pd.read_parquet(config.get("events_with_features_path", "data_processed/events_with_features.parquet"))
+    events["earnings_date"] = pd.to_datetime(events["earnings_date"], errors="coerce")
+    car_panel_path = Path(config.get("car_panel_path", "data_processed/event_car_panel.parquet"))
+    car_panel = pd.read_parquet(car_panel_path) if car_panel_path.exists() else pd.DataFrame()
+    traj_path = Path(config.get("trajectories_path", "data_processed/call_trajectories.parquet"))
+    trajectories = pd.read_parquet(traj_path) if traj_path.exists() else pd.DataFrame()
+    return events, car_panel, trajectories
 
 
-def _parse_json_list(value) -> list:
-    if value is None or pd.isna(value):
-        return []
-    if isinstance(value, list):
-        return value
-    try:
-        import json
-
-        parsed = json.loads(value)
-        return parsed if isinstance(parsed, list) else []
-    except (ValueError, TypeError):
-        return []
-
-
-def _format_metric(value) -> str:
-    if pd.isna(value):
-        return "n/a"
-    return f"{value:.2%}"
-
-
-def _render_signal_card(row) -> None:
-    signals = []
-    for key, label in SIGNAL_LABELS.items():
-        flag_col = f"{key}_flag"
-        count_col = f"{key}_count"
-        if flag_col in row and bool(row.get(flag_col)):
-            count = int(row.get(count_col, 1))
-            signals.append(f"{label} ({count})")
-
-    snippets = []
-    for key in SIGNAL_LABELS:
-        snippet_col = f"{key}_snippets"
-        snippets.extend(_parse_json_list(row.get(snippet_col)))
-
-    snippet_text = snippets[0] if snippets else ""
-    date_val = row.get("earnings_date")
-    date_str = pd.to_datetime(date_val).date().isoformat() if pd.notna(date_val) else "unknown"
-    tone_shift = row.get("tone_shift")
-    tone_shift_display = f"{tone_shift:.3f}" if pd.notna(tone_shift) else "n/a"
-
-    st.markdown(
-        f"""
-        <div class="signal-card">
-            <div class="signal-card-header">{row.get('ticker', '')} — {date_str}</div>
-            <div class="signal-card-sub">{row.get('company', '')}</div>
-            <div class="signal-card-metrics">
-                <span>Abn 1d: {_format_metric(row.get('abn_ret_1d'))}</span>
-                <span>Abn 5d: {_format_metric(row.get('abn_ret_5d'))}</span>
-                <span>Tone shift: {tone_shift_display}</span>
-            </div>
-            <div class="signal-card-signals">{", ".join(signals) if signals else "No detected signals"}</div>
-            <div class="signal-card-snippet">{snippet_text}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+def _plotly_layout(title: str = "", height: int = 380) -> dict:
+    return dict(
+        title=dict(text=title, font=dict(size=14, color=PALETTE["text"])),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor=PALETTE["surface"],
+        font=dict(color=PALETTE["text"], family="Inter, sans-serif", size=12),
+        height=height,
+        margin=dict(l=48, r=24, t=46, b=40),
+        xaxis=dict(gridcolor="#1B2538", zerolinecolor="#334155"),
+        yaxis=dict(gridcolor="#1B2538", zerolinecolor="#334155"),
+        legend=dict(bgcolor="rgba(15,22,35,0.8)", bordercolor=PALETTE["border"], borderwidth=1),
     )
 
 
 def main() -> None:
-    st.set_page_config(page_title="Biotech Earnings NLP", layout="wide")
-    st.title("Biotech Earnings NLP Dashboard")
-    st.write(
-        "Track how prepared remarks and Q&A tone relate to post-earnings returns for Health Care tickers."
-    )
-
-    st.info(
-        "Stock returns = % price change; abnormal returns = stock minus benchmark (XBI) to isolate firm-specific moves.\n"
-        "Event window = days after the earnings date (e.g., +1d, +5d)."
-    )
-
     st.markdown(
         """
         <style>
-        .signal-card {
-            background: #0f172a;
-            border: 1px solid #1f2937;
+        .stApp { background-color: #080C14; color: #F1F5F9; }
+        div[data-testid="stMetric"] {
+            background: #0F1623;
+            border: 1px solid #1E293B;
             border-radius: 14px;
             padding: 14px 16px;
-            margin-bottom: 16px;
-            box-shadow: 0 6px 18px rgba(15, 23, 42, 0.25);
-        }
-        .signal-card-header {
-            font-weight: 700;
-            font-size: 1.05rem;
-            color: #f8fafc;
-            margin-bottom: 4px;
-        }
-        .signal-card-sub {
-            color: #cbd5f5;
-            font-size: 0.9rem;
-            margin-bottom: 8px;
-        }
-        .signal-card-metrics span {
-            display: inline-block;
-            margin-right: 12px;
-            font-size: 0.85rem;
-            color: #e2e8f0;
-        }
-        .signal-card-signals {
-            margin-top: 8px;
-            font-weight: 600;
-            color: #38bdf8;
-        }
-        .signal-card-snippet {
-            margin-top: 8px;
-            color: #e2e8f0;
-            font-size: 0.85rem;
         }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    config_path = Path("config/config.yaml")
-    config = load_config(config_path)
-    df = load_data(config)
+    config = load_config(Path("config/config.yaml"))
+    events, car_panel, trajectories = load_datasets(config)
 
-    if df.empty:
-        st.warning("No data available.")
-        return
-
-    st.sidebar.header("Filters")
-    tickers = sorted(df["ticker"].dropna().unique())
-    selected_tickers = st.sidebar.multiselect("Tickers", tickers, default=tickers)
-
-    date_min = df["earnings_date"].min().date()
-    date_max = df["earnings_date"].max().date()
-    date_range = st.sidebar.date_input("Earnings date range", (date_min, date_max))
-    search_query = st.sidebar.text_input("Search transcripts", "")
-
-    available_signals = [key for key in SIGNAL_LABELS if f"{key}_flag" in df.columns]
-    selected_signals = st.sidebar.multiselect(
-        "Signal filters", [SIGNAL_LABELS[key] for key in available_signals]
+    st.title("Biotech Earnings NLP · Signal & Event-Study Studio (v2)")
+    st.caption(
+        "Turn-by-turn full-softmax FinBERT polarity, directional FDA/clinical catalyst extraction, and trading-day market-model event studies across S&P 500 Health Care."
     )
-    signal_match_mode = st.sidebar.radio("Signal match", ["Any", "All"], horizontal=True)
 
-    max_results = st.sidebar.slider("Max results", 5, 200, 40)
+    # Sidebar filters
+    st.sidebar.header("Universe Filters")
+    subsectors = sorted(events["subsector_label"].dropna().unique().tolist()) if "subsector_label" in events.columns else []
+    sel_subs = st.sidebar.multiselect("GICS Subsector", subsectors, default=subsectors)
+    filtered = events[events["subsector_label"].isin(sel_subs)] if sel_subs else events.copy()
 
-    filtered = df.copy()
-    if selected_tickers:
-        filtered = filtered[filtered["ticker"].isin(selected_tickers)]
+    tickers = sorted(filtered["ticker"].dropna().unique().tolist())
+    sel_tickers = st.sidebar.multiselect("Tickers (optional)", tickers, default=[])
+    if sel_tickers:
+        filtered = filtered[filtered["ticker"].isin(sel_tickers)]
 
-    if isinstance(date_range, tuple) and len(date_range) == 2:
-        start_date, end_date = date_range
+    dmin, dmax = events["earnings_date"].min().date(), events["earnings_date"].max().date()
+    drange = st.sidebar.date_input("Earnings Date Range", (dmin, dmax))
+    if isinstance(drange, tuple) and len(drange) == 2:
         filtered = filtered[
-            (filtered["earnings_date"].dt.date >= start_date)
-            & (filtered["earnings_date"].dt.date <= end_date)
+            (filtered["earnings_date"].dt.date >= drange[0]) & (filtered["earnings_date"].dt.date <= drange[1])
         ]
 
-    if search_query:
-        query = search_query.lower()
-        filtered = filtered[
-            filtered["qa_text"].fillna("").str.lower().str.contains(query)
-            | filtered["prepared_text"].fillna("").str.lower().str.contains(query)
-        ]
-
-    if selected_signals and available_signals:
-        selected_keys = [
-            key for key, label in SIGNAL_LABELS.items() if label in selected_signals
-        ]
-        if selected_keys:
-            if signal_match_mode == "All":
-                for key in selected_keys:
-                    filtered = filtered[filtered[f"{key}_flag"].fillna(False)]
-            else:
-                mask = False
-                for key in selected_keys:
-                    mask = mask | filtered[f"{key}_flag"].fillna(False)
-                filtered = filtered[mask]
-
-    filtered = filtered.sort_values("earnings_date", ascending=False)
-
-    st.subheader("Signal cards")
-    st.caption(f"{len(filtered)} calls match the current filters.")
-
-    if filtered.empty:
-        st.info("No calls match the current filters.")
-    else:
-        card_rows = filtered.head(max_results)
-        for i in range(0, len(card_rows), 2):
-            cols = st.columns(2)
-            for col, (_, row) in zip(cols, card_rows.iloc[i : i + 2].iterrows()):
-                with col:
-                    _render_signal_card(row)
-
-    st.subheader("Event detail")
-    if filtered.empty:
-        st.info("Select filters to view event details.")
-        return
-
-    filtered = filtered.copy()
-    filtered["event_label"] = (
-        filtered["ticker"].astype(str)
-        + " | "
-        + filtered["earnings_date"].dt.date.astype(str)
-        + " | "
-        + filtered["company"].fillna("")
+    # Top KPI strip
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Filtered Calls", f"{len(filtered):,}")
+    c2.metric("Mean Q&A Polarity", f"{filtered['qa_sent_score'].mean():+.3f}")
+    c3.metric("Mean Tone Shift", f"{filtered['tone_shift'].mean():+.3f}")
+    c4.metric(
+        "Median |CAR[-1,+1]|",
+        f"{filtered['car_m1_p1'].abs().median() * 100:.2f}%" if "car_m1_p1" in filtered.columns else "n/a",
     )
-    selected_label = st.selectbox("Choose an event", filtered["event_label"].tolist())
-    row = filtered[filtered["event_label"] == selected_label].iloc[0]
-    ticker = row.get("ticker")
 
-    return_options = [col for col in ["abn_ret_1d", "abn_ret_5d"] if col in df.columns]
-    return_col = return_options[0] if return_options else None
-    other_col = "abn_ret_5d" if return_col == "abn_ret_1d" else "abn_ret_1d"
+    tab_wave, tab_car, tab_catalysts, tab_models = st.tabs(
+        ["Call Waveform Explorer", "Event-Study CAR[-5,+20]", "Catalysts & Regimes", "Walk-Forward ML & Backtest"]
+    )
 
-    st.subheader(f"{ticker} earnings on {pd.to_datetime(row.get('earnings_date')).date()}")
-    col1, col2, col3 = st.columns(3)
-    col1.metric(return_col.replace("_", " ") if return_col else "Abn ret", _format_metric(row.get(return_col)))
-    col2.metric(other_col.replace("_", " "), _format_metric(row.get(other_col)))
-    col3.metric("Tone shift (Q&A - Prepared)", f"{row.get('tone_shift', float('nan')):.3f}")
+    with tab_wave:
+        if filtered.empty:
+            st.warning("No calls match your current filters.")
+        else:
+            sorted_f = filtered.sort_values("earnings_date", ascending=False).copy()
+            sorted_f["label"] = (
+                sorted_f["ticker"]
+                + " | "
+                + sorted_f["earnings_date"].dt.strftime("%Y-%m-%d")
+                + " | "
+                + sorted_f["company"].fillna("")
+            )
+            chosen_lbl = st.selectbox("Select an Earnings Call", sorted_f["label"].tolist())
+            row = sorted_f[sorted_f["label"] == chosen_lbl].iloc[0]
+            eid = row.get("event_id", "")
 
-    ticker_df = df[df["ticker"] == ticker].sort_values("earnings_date")
-    if not ticker_df.empty:
-        st.markdown("### Sentiment trend (Q&A)")
-        st.line_chart(ticker_df.set_index("earnings_date")["qa_sent_score"], height=250)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("CAR [-1, +1]", f"{row.get('car_m1_p1', np.nan)*100:+.2f}%" if pd.notna(row.get("car_m1_p1")) else "n/a")
+            m2.metric("Drift [+1, +20]", f"{row.get('car_p1_p20', np.nan)*100:+.2f}%" if pd.notna(row.get("car_p1_p20")) else "n/a")
+            m3.metric("Tone Shift (Q&A−Prep)", f"{row.get('tone_shift', np.nan):+.3f}")
+            m4.metric("Q&A Tone Surprise (4Q)", f"{row.get('qa_tone_surprise_4q', np.nan):+.3f}" if pd.notna(row.get("qa_tone_surprise_4q")) else "n/a")
 
-        st.markdown("### Returns vs sentiment")
-        st.bar_chart(ticker_df.set_index("earnings_date")[["abn_ret_1d", "abn_ret_5d"]])
-
-        if return_col:
-            st.markdown("### QA sentiment vs abnormal return")
-            scatter_data = ticker_df[["qa_sent_score", return_col, "earnings_date"]].dropna()
-            if not scatter_data.empty:
-                chart = (
-                    alt.Chart(scatter_data)
-                    .mark_circle(size=70, opacity=0.8, color="#64ffda")
-                    .encode(
-                        x="qa_sent_score",
-                        y=return_col,
-                        tooltip=["earnings_date", "qa_sent_score", return_col],
+            if not trajectories.empty and eid:
+                tr = trajectories[trajectories["event_id"] == eid].sort_values("turn_idx").reset_index(drop=True)
+                if not tr.empty:
+                    tr["smooth"] = tr["polarity"].rolling(5, min_periods=1, center=True).mean()
+                    fig = go.Figure()
+                    qa_idx = tr.index[tr["section"] == "qa"].tolist()
+                    if qa_idx:
+                        fig.add_vline(x=qa_idx[0] - 0.5, line_dash="dash", line_color=PALETTE["amber"], annotation_text="Q&A Start")
+                    fig.add_hline(y=0, line_color="#475569", line_width=1)
+                    fig.add_trace(
+                        go.Scatter(
+                            x=tr.index,
+                            y=tr["smooth"],
+                            mode="lines",
+                            name="5-Turn Smooth Polarity",
+                            line=dict(color="#F8FAFC", width=2.5),
+                        )
                     )
-                )
-                trend = chart.transform_regression("qa_sent_score", return_col).mark_line(color="#ff7edb")
-                st.altair_chart(chart + trend, use_container_width=True)
-            else:
-                st.info("Not enough data to plot scatter.")
+                    for role, col in [("management", PALETTE["emerald"]), ("analyst", PALETTE["sky"])]:
+                        sub_r = tr[tr["speaker_role"] == role]
+                        fig.add_trace(
+                            go.Scatter(
+                                x=sub_r.index,
+                                y=sub_r["polarity"],
+                                mode="markers",
+                                name=role.title(),
+                                marker=dict(size=8, color=col, line=dict(width=1, color=PALETTE["bg"])),
+                                customdata=np.stack([sub_r["speaker_name"], sub_r["catalysts"], sub_r["snippet"]], axis=-1),
+                                hovertemplate="<b>%{customdata[0]}</b><br>Polarity: %{y:+.3f}<br>Catalysts: %{customdata[1]}<br>%{customdata[2]}<extra></extra>",
+                            )
+                        )
+                    fig.update_layout(**_plotly_layout(f"{row['ticker']} Turn-by-Turn FinBERT Polarity Waveform ({len(tr)} turns)", height=400))
+                    fig.update_yaxes(range=[-1.05, 1.05], title="FinBERT Polarity")
+                    fig.update_xaxes(title="Speaker Turn Index")
+                    st.plotly_chart(fig, use_container_width=True)
 
-    st.markdown("### Transcripts")
-    with st.expander("Prepared remarks"):
-        st.write(row.get("prepared_text", ""))
-    with st.expander("Q&A"):
-        st.write(row.get("qa_text", ""))
+            col_p, col_q = st.columns(2)
+            with col_p:
+                with st.expander("Prepared Remarks"):
+                    st.write(row.get("prepared_text", "")[:8000])
+            with col_q:
+                with st.expander("Unscripted Q&A"):
+                    st.write(row.get("qa_text", "")[:8000])
 
-    csv_bytes = filtered.drop(columns=["event_label"]).to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "Download filtered events", data=csv_bytes, file_name="filtered_events.csv", mime="text/csv"
-    )
+    with tab_car:
+        if not car_panel.empty and not filtered.empty:
+            sig = st.selectbox(
+                "Stratify Event-Study CAR by Signal",
+                ["qa_tone_surprise_4q", "qa_sent_score", "tone_shift", "analyst_q_polarity", "qa_tail_neg_p10", "net_catalyst_rate"],
+            )
+            sub_ev = filtered.dropna(subset=[sig, "event_id"]).copy()
+            q75, q25 = sub_ev[sig].quantile(0.75), sub_ev[sig].quantile(0.25)
+            sub_ev["Quartile"] = np.where(sub_ev[sig] >= q75, "Top Quartile", np.where(sub_ev[sig] <= q25, "Bottom Quartile", "Middle 50%"))
+            merged = car_panel.merge(sub_ev[["event_id", "Quartile"]], on="event_id", how="inner")
+            agg = merged.groupby(["Quartile", "rel_day"])["car_mm"].mean().reset_index()
+            agg["car_pct"] = agg["car_mm"] * 100.0
 
-    st.markdown(
-        "**Finance terms**: Earnings date = event anchor; abnormal return = stock minus XBI benchmark; event window = days after the event; tone shift = Q&A sentiment minus prepared sentiment."
-    )
+            fig = px.line(
+                agg,
+                x="rel_day",
+                y="car_pct",
+                color="Quartile",
+                color_discrete_map={"Top Quartile": PALETTE["emerald"], "Middle 50%": PALETTE["muted"], "Bottom Quartile": PALETTE["rose"]},
+            )
+            fig.add_vrect(x0=-1, x1=1, fillcolor=PALETTE["sky"], opacity=0.08, line_width=0)
+            fig.add_vline(x=0, line_dash="dash", line_color=PALETTE["sky"])
+            fig.add_hline(y=0, line_color="#475569")
+            fig.update_layout(**_plotly_layout(f"Market-Model CAR[-5, +20] by {sig}", height=430))
+            fig.update_yaxes(title="Cumulative Abnormal Return (%)")
+            fig.update_xaxes(title="Trading Days Relative to Earnings Call")
+            st.plotly_chart(fig, use_container_width=True)
+
+    with tab_catalysts:
+        if not filtered.empty:
+            q_df = filtered.copy()
+            q_df["qtr"] = q_df["earnings_date"].dt.to_period("Q").astype(str)
+            q_agg = q_df.groupby("qtr").agg(
+                qa_polarity=("qa_sent_score", "mean"),
+                risk_1k=("qa_risk_rate", lambda s: s.mean() * 1000.0),
+            ).reset_index()
+            fig = px.line(q_agg, x="qtr", y="qa_polarity", markers=True, color_discrete_sequence=[PALETTE["emerald"]])
+            fig.update_layout(**_plotly_layout("Quarterly Health Care Q&A Polarity Regime Timeline", height=370))
+            st.plotly_chart(fig, use_container_width=True)
+
+    with tab_models:
+        wf_path = Path("data_processed/walkforward_model_summary.csv")
+        if wf_path.exists():
+            st.subheader("Expanding-Window Walk-Forward Model Summary (2017–2025 OOS)")
+            st.dataframe(pd.read_csv(wf_path), use_container_width=True)
+        bt_path = Path("data_processed/backtest_pead20_ridge.parquet")
+        if bt_path.exists():
+            bt = pd.read_parquet(bt_path).sort_values("earnings_date")
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=bt["earnings_date"], y=bt["cum_gross"] * 100, name="Gross Spread", line=dict(color=PALETTE["sky"], dash="dash")))
+            fig.add_trace(go.Scatter(x=bt["earnings_date"], y=bt["cum_net"] * 100, name="Net Spread (10 bps RT)", line=dict(color=PALETTE["emerald"], width=2.5)))
+            fig.update_layout(**_plotly_layout("Out-of-Sample Long Q5 / Short Q1 Post-Earnings Drift (+20d)", height=380))
+            fig.update_yaxes(title="Cumulative Return (%)")
+            st.plotly_chart(fig, use_container_width=True)
 
 
 if __name__ == "__main__":

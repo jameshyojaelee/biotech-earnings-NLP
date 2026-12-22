@@ -1,10 +1,10 @@
 [project]
-name = "earnings-nlp"
-version = "0.1.0"
-description = "Biotech earnings call NLP and event study pipeline"
-authors = [{ name = "Your Name", email = "you@example.com" }]
+name = "biotech-earnings-nlp"
+version = "2.0.0"
+description = "Turn-by-turn FinBERT sentiment, biotech catalyst extraction, and trading-day market-model event studies for S&P 500 Health Care earnings calls"
+authors = [{ name = "James Hyojae Lee" }]
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = []
 
 [tool.setuptools]

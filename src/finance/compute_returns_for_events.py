@@ -1,17 +1,15 @@
-"""Compute event-window returns and abnormal returns for earnings calls."""
+"""Compute trading-day market-model event-study returns for all earnings events."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import List
 
 import pandas as pd
 import yaml
 
-from .returns import compute_event_window_returns, download_price_history
-from .surprise import compute_beat_miss_flag
-
+from .returns import compute_trading_day_event_study, download_price_history
+from .taxonomy import BENCHMARK_ETFS
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
 
@@ -21,38 +19,62 @@ def load_config(config_path: Path) -> dict:
         return yaml.safe_load(f)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Compute returns and abnormal returns for events.")
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="Path to config.yaml")
-    parser.add_argument("--windows", nargs="*", type=int, default=[1, 5], help="Forward day windows to compute")
-    parser.add_argument("--refresh-cache", action="store_true", help="Redownload prices instead of using cache")
-    args = parser.parse_args()
+def run_event_returns(config_path: Path = DEFAULT_CONFIG, refresh_cache: bool = False) -> pd.DataFrame:
+    config = load_config(config_path)
+    base_path = Path(config.get("events_base_path", "data_processed/events_base.parquet"))
+    out_path = Path(config.get("events_with_returns_path", "data_processed/events_with_returns.parquet"))
+    panel_path = Path(config.get("car_panel_path", "data_processed/event_car_panel.parquet"))
+    cache_dir = Path(config.get("price_cache_dir", "data_raw/prices"))
 
-    config = load_config(Path(args.config))
+    events = pd.read_parquet(base_path)
+    events["earnings_date"] = pd.to_datetime(events["earnings_date"], errors="coerce")
 
-    events_path = Path(config.get("events_base_path", "data_processed/events_base.parquet"))
-    output_path = Path(config.get("events_with_returns_path", "data_processed/events_with_returns.parquet"))
-    benchmark = config.get("benchmark_ticker", "XBI")
-    start = config.get("price_start_date", "2013-01-01")
-    end = config.get("price_end_date", "2025-12-31")
-    price_cache_dir = config.get("price_cache_dir")
+    start_date = config.get("price_start_date", "2012-06-01")
+    end_date = config.get("price_end_date", "2025-06-30")
+    # Ensure at least 200 days of pre-event history before the earliest earnings date
+    min_ev = events["earnings_date"].min()
+    if pd.notna(min_ev):
+        needed_start = (min_ev - pd.Timedelta(days=230)).strftime("%Y-%m-%d")
+        if needed_start < start_date:
+            start_date = needed_start
 
-    events = pd.read_parquet(events_path)
-    tickers: List[str] = sorted(set(events["ticker"].unique().tolist()) | {benchmark})
+    tickers = sorted(events["ticker"].dropna().astype(str).str.upper().unique().tolist())
+    all_symbols = list(dict.fromkeys(tickers + BENCHMARK_ETFS))
 
+    print(f"Downloading/loading daily prices for {len(all_symbols)} symbols ({start_date} to {end_date})...")
     prices = download_price_history(
-        tickers,
-        start=start,
-        end=end,
-        price_cache_dir=price_cache_dir,
-        refresh_cache=args.refresh_cache,
+        all_symbols,
+        start=start_date,
+        end=end_date,
+        price_cache_dir=cache_dir,
+        refresh_cache=refresh_cache,
     )
-    with_returns = compute_event_window_returns(events, prices, benchmark_ticker=benchmark, window_days=args.windows)
-    with_returns["beat_miss_flag"] = compute_beat_miss_flag(with_returns, ret_col="ret_1d")
+    missing_tickers = [t for t in tickers if t not in prices.columns or prices[t].dropna().empty]
+    if missing_tickers:
+        print(f"Warning: missing price history for {len(missing_tickers)} tickers: {missing_tickers}")
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with_returns.to_parquet(output_path, index=False)
-    print(f"Saved events with returns to {output_path}")
+    enriched, car_panel = compute_trading_day_event_study(events, prices)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    enriched.to_parquet(out_path, index=False)
+    car_panel.to_parquet(panel_path, index=False)
+
+    valid_m1_p1 = enriched["car_m1_p1"].notna().sum()
+    valid_p1_p5 = enriched["car_p1_p5"].notna().sum()
+    valid_p1_p20 = enriched["car_p1_p20"].notna().sum()
+    print(
+        f"Saved {len(enriched)} events to {out_path} and {len(car_panel):,} CAR rows to {panel_path}\n"
+        f"Coverage: CAR[-1,+1]={valid_m1_p1}/{len(enriched)}, CAR[+1,+5]={valid_p1_p5}/{len(enriched)}, "
+        f"CAR[+1,+20]={valid_p1_p20}/{len(enriched)}"
+    )
+    return enriched
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Compute trading-day market-model returns for earnings events.")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--refresh-cache", action="store_true")
+    args = parser.parse_args()
+    run_event_returns(Path(args.config), refresh_cache=args.refresh_cache)
 
 
 if __name__ == "__main__":
